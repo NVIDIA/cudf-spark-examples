@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (c) 2025, NVIDIA CORPORATION.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION.
 
 set -eo pipefail
 
@@ -100,7 +100,7 @@ else
     WORKER_MACHINE_TYPE="g2-standard-8"   # 1 L4 GPU per node
 fi
 
-if gcloud dataproc clusters list | grep -q "${cluster_name}"; then
+if gcloud dataproc clusters list | grep "${cluster_name}" >/dev/null; then
     echo "Cluster ${cluster_name} already exists."
     exit 0
 fi
