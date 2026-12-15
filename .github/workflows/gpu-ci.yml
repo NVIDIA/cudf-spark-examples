@@ -53,6 +53,8 @@ jobs:
     outputs:
       suites: ${{ steps.select.outputs.suites }}
       required-jobs: ${{ steps.select.outputs.required-jobs }}
+      merge-sha: ${{ steps.merge.outputs.merge-sha }}
+      base-sha: ${{ steps.merge.outputs.base-sha }}
     steps:
       - name: Checkout approved source
         uses: NVIDIA/spark-rapids-common/checkout@main
@@ -66,6 +68,56 @@ jobs:
           catalog-path: .github/gpu-ci-suites.json
           base-branch: main
           selector-job: select
+      - name: Resolve approved PR merge
+        if: contains(fromJSON(steps.select.outputs.suites), 'udf')
+        id: merge
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const match = /^refs\/heads\/pull-request\/([1-9][0-9]*)$/.exec(context.ref);
+            if (!match) throw new Error('Expected an approved copied PR');
+            const pull_number = Number(match[1]);
+            const shaRe = /^[0-9a-f]{40}$/;
+            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+            for (const delay of [0, 2000, 5000, 10000]) {
+              if (delay) await sleep(delay);
+              const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number});
+              if (pr.state !== 'open' || pr.head?.sha !== context.sha || pr.base?.ref !== 'main') {
+                throw new Error('PR head or target changed during suite selection');
+              }
+              if (!shaRe.test(pr.base?.sha || '')) throw new Error('Invalid PR base SHA');
+              if (pr.mergeable === false) {
+                throw new Error(`PR #${pull_number} has merge conflicts against main`);
+              }
+              if (pr.mergeable !== true || !shaRe.test(pr.merge_commit_sha || '')) continue;
+              let commit;
+              try {
+                ({data: commit} = await github.rest.git.getCommit({
+                  ...context.repo, commit_sha: pr.merge_commit_sha,
+                }));
+              } catch (err) {
+                if (err?.status === 404) continue;
+                throw err;
+              }
+              const parents = (commit.parents || []).map(p => p.sha);
+              if (commit.sha !== pr.merge_commit_sha || parents.length !== 2 || parents[1] !== context.sha) {
+                continue;
+              }
+              let baseSha = pr.base.sha;
+              if (parents[0] !== baseSha) {
+                const {data: ref} = await github.rest.git.getRef({...context.repo, ref: 'heads/main'});
+                if (ref.ref === 'refs/heads/main' && ref.object?.type === 'commit' &&
+                    shaRe.test(ref.object.sha) && parents[0] === ref.object.sha) {
+                  baseSha = ref.object.sha;
+                } else {
+                  continue;
+                }
+              }
+              core.setOutput('merge-sha', pr.merge_commit_sha);
+              core.setOutput('base-sha', baseSha);
+              return;
+            }
+            throw new Error(`PR #${pull_number} test merge commit is not ready; rerun CI`);
 
   build:
     name: Build UDF test artifacts
@@ -75,10 +127,13 @@ jobs:
       contents: read
     # Same recipe/cache keys as trusted main; artifacts remain in this caller run.
     uses: ./.github/workflows/udf-build.yml
+    with:
+      merge-sha: ${{ needs.select.outputs.merge-sha }}
+      base-sha: ${{ needs.select.outputs.base-sha }}
 
   gpu-test:
     name: UDF tests
-    needs: build
+    needs: [select, build]
     runs-on: ubuntu-latest
     # Six 15-minute queues, a final 60-minute re-wait, one 15-minute test run,
     # and startup/cancellation overhead. Workload failures are never retried.
@@ -96,7 +151,7 @@ jobs:
           workflow-ref: ${{ github.ref_name }}
           source-ref: ${{ github.ref }}
           source-sha: ${{ github.sha }}
-          workload: ${{ toJSON(needs.build.outputs) }}
+          workload: '{"artifact-id":"${{ needs.build.outputs.artifact-id }}","merge-sha":"${{ needs.select.outputs.merge-sha }}","base-sha":"${{ needs.select.outputs.base-sha }}"}'
           # Common owns the Linux amd64 single-GPU pools; only queued workers can fall back.
           runner-type: gpu-amd64
           queue-policy: extended
