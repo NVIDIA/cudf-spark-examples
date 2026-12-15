@@ -105,10 +105,19 @@ jobs:
               }
               let baseSha = pr.base.sha;
               if (parents[0] !== baseSha) {
-                const {data: ref} = await github.rest.git.getRef({...context.repo, ref: 'heads/main'});
-                if (ref.ref === 'refs/heads/main' && ref.object?.type === 'commit' &&
-                    shaRe.test(ref.object.sha) && parents[0] === ref.object.sha) {
-                  baseSha = ref.object.sha;
+                if (!shaRe.test(parents[0] || '')) continue;
+                let lineage;
+                try {
+                  ({data: lineage} = await github.rest.repos.compareCommitsWithBasehead({
+                    ...context.repo, basehead: `${parents[0]}...refs/heads/main`, per_page: 1,
+                  }));
+                } catch (err) {
+                  if (err?.status === 404) continue;
+                  throw err;
+                }
+                if (['ahead', 'identical'].includes(lineage.status) &&
+                    lineage.merge_base_commit?.sha === parents[0]) {
+                  baseSha = parents[0];
                 } else {
                   continue;
                 }

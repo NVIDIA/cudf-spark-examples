@@ -80,19 +80,18 @@ jobs:
         uses: actions/github-script@v9
         timeout-minutes: 3
         with:
+          retries: 2
+          retry-exempt-status-codes: 400,401,403,404,410,422,429,451
           script: |
-            const api = getOctokit(core.getInput('github-token'), {
-              retry: {enabled: true, retries: 2, doNotRetry: [400, 401, 403, 404, 410, 422, 429, 451]},
-            }).rest;
             const baseSha = process.env.BASE_SHA;
             const mergeSha = process.env.MERGE_SHA;
-            const {data: lineage} = await api.repos.compareCommitsWithBasehead({
+            const {data: lineage} = await github.rest.repos.compareCommitsWithBasehead({
               ...context.repo, basehead: `${baseSha}...refs/heads/main`, per_page: 1,
             });
             if (!['ahead', 'identical'].includes(lineage.status) || lineage.merge_base_commit?.sha !== baseSha) {
               throw new Error(`Selected base ${baseSha} is not an ancestor of main`);
             }
-            const {data: commit} = await api.git.getCommit({...context.repo, commit_sha: mergeSha});
+            const {data: commit} = await github.rest.git.getCommit({...context.repo, commit_sha: mergeSha});
             const parents = (commit.parents || []).map(p => p.sha);
             if (commit.sha !== mergeSha || parents.length !== 2 || parents[0] !== baseSha || parents[1] !== context.sha) {
               throw new Error('Selected merge commit does not match the trusted main base and approved PR head');
