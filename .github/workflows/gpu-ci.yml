@@ -47,7 +47,10 @@ env:
 jobs:
   select:
     name: Select GPU test suites
-    if: github.repository == 'NVIDIA/cudf-spark-examples'
+    if: >-
+      github.repository == 'NVIDIA/cudf-spark-examples' &&
+      github.event_name == 'push' && !github.event.deleted &&
+      startsWith(github.ref, 'refs/heads/pull-request/')
     runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
@@ -56,56 +59,50 @@ jobs:
       merge-sha: ${{ steps.merge.outputs.merge-sha }}
       base-sha: ${{ steps.merge.outputs.base-sha }}
     steps:
-      - name: Checkout approved source
-        uses: NVIDIA/spark-rapids-common/checkout@main
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Select suites from the full PR diff
-        id: select
-        uses: NVIDIA/spark-rapids-common/workflow-suite-selector@main
-        with:
-          catalog-path: .github/gpu-ci-suites.json
-          base-branch: main
-          selector-job: select
       - name: Resolve approved PR merge
-        if: contains(fromJSON(steps.select.outputs.suites), 'udf')
         id: merge
         uses: actions/github-script@v9
         with:
+          retries: 2
+          retry-exempt-status-codes: 400,401,403,404,410,422,429,451
           script: |
-            const match = /^refs\/heads\/pull-request\/([1-9][0-9]*)$/.exec(context.ref);
+            const match = /^refs\/heads\/pull-request\/([1-9][0-9]*)$/.exec(context.ref || '');
             if (!match) throw new Error('Expected an approved copied PR');
             const pull_number = Number(match[1]);
-            const shaRe = /^[0-9a-f]{40}$/;
+            const shaRe = /^[0-9a-f]{40}$/i;
+            const norm = v => (typeof v === 'string' && shaRe.test(v) ? v.toLowerCase() : null);
+            const headSha = norm(context.sha);
+            if (!headSha) throw new Error('Expected a 40-hex approved PR head SHA');
             const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-            for (const delay of [0, 2000, 5000, 10000]) {
+            for (const delay of [0, 2000, 5000, 5000, 5000, 5000]) {
               if (delay) await sleep(delay);
               const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number});
-              if (pr.state !== 'open' || pr.head?.sha !== context.sha || pr.base?.ref !== 'main') {
+              if (pr.state !== 'open' || norm(pr.head?.sha) !== headSha || pr.base?.ref !== 'main') {
                 throw new Error('PR head or target changed during suite selection');
               }
-              if (!shaRe.test(pr.base?.sha || '')) throw new Error('Invalid PR base SHA');
+              const prBaseSha = norm(pr.base?.sha);
+              if (!prBaseSha) throw new Error('Invalid PR base SHA');
               if (pr.mergeable === false) {
                 throw new Error(`PR #${pull_number} has merge conflicts against main`);
               }
-              if (pr.mergeable !== true || !shaRe.test(pr.merge_commit_sha || '')) continue;
+              const mergeSha = norm(pr.merge_commit_sha);
+              if (pr.mergeable !== true || !mergeSha) continue;
               let commit;
               try {
                 ({data: commit} = await github.rest.git.getCommit({
-                  ...context.repo, commit_sha: pr.merge_commit_sha,
+                  ...context.repo, commit_sha: mergeSha,
                 }));
               } catch (err) {
                 if (err?.status === 404) continue;
                 throw err;
               }
-              const parents = (commit.parents || []).map(p => p.sha);
-              if (commit.sha !== pr.merge_commit_sha || parents.length !== 2 || parents[1] !== context.sha) {
+              const parents = (commit.parents || []).map(p => norm(p?.sha));
+              if (norm(commit.sha) !== mergeSha || parents.length !== 2 || parents[1] !== headSha) {
                 continue;
               }
-              let baseSha = pr.base.sha;
+              let baseSha = prBaseSha;
               if (parents[0] !== baseSha) {
-                if (!shaRe.test(parents[0] || '')) continue;
+                if (!parents[0]) continue;
                 let lineage;
                 try {
                   ({data: lineage} = await github.rest.repos.compareCommitsWithBasehead({
@@ -116,17 +113,85 @@ jobs:
                   throw err;
                 }
                 if (['ahead', 'identical'].includes(lineage.status) &&
-                    lineage.merge_base_commit?.sha === parents[0]) {
+                    norm(lineage.merge_base_commit?.sha) === parents[0]) {
                   baseSha = parents[0];
                 } else {
                   continue;
                 }
               }
-              core.setOutput('merge-sha', pr.merge_commit_sha);
+              core.setOutput('merge-sha', mergeSha);
               core.setOutput('base-sha', baseSha);
               return;
             }
             throw new Error(`PR #${pull_number} test merge commit is not ready; rerun CI`);
+      - name: Checkout approved PR merge
+        uses: NVIDIA/spark-rapids-common/checkout@main
+        with:
+          ref: ${{ steps.merge.outputs.merge-sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Checkout shared suite selector
+        uses: NVIDIA/spark-rapids-common/checkout@main
+        with:
+          repository: NVIDIA/spark-rapids-common
+          ref: main
+          path: .ci-common
+          sparse-checkout: workflow-suite-selector
+          persist-credentials: false
+      - name: Select suites from verified PR merge
+        id: select
+        env:
+          MERGE_SHA: ${{ steps.merge.outputs.merge-sha }}
+          BASE_SHA: ${{ steps.merge.outputs.base-sha }}
+        uses: actions/github-script@v9
+        with:
+          retries: 2
+          retry-exempt-status-codes: 400,401,403,404,410,422,429,451
+          script: |
+            const fs = require('node:fs');
+            const {execFileSync} = require('node:child_process');
+            const {selectSuites} = require('./.ci-common/workflow-suite-selector/index.js');
+            const match = /^refs\/heads\/pull-request\/([1-9][0-9]*)$/.exec(context.ref || '');
+            if (!match) throw new Error('Expected an approved copied PR');
+            const pull_number = Number(match[1]);
+            const shaRe = /^[0-9a-f]{40}$/i;
+            const norm = v => (typeof v === 'string' && shaRe.test(v) ? v.toLowerCase() : null);
+            const mergeSha = norm(process.env.MERGE_SHA);
+            const baseSha = norm(process.env.BASE_SHA);
+            const headSha = norm(context.sha);
+            if (!mergeSha || !baseSha || !headSha) {
+              throw new Error('Expected 40-hex SHAs for verified PR merge selection');
+            }
+            const git = args => execFileSync('git', ['--no-replace-objects', ...args], {
+              encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+            });
+            const actualHead = norm(git(['rev-parse', '--verify', 'HEAD^{commit}']).trim());
+            const parents = git(['show', '-s', '--format=%P', 'HEAD']).trim().split(/\s+/).filter(Boolean).map(norm);
+            if (actualHead !== mergeSha || parents.length !== 2 || parents[0] !== baseSha || parents[1] !== headSha) {
+              throw new Error('Checked-out PR merge commit does not match verified base and head');
+            }
+            const catalog = JSON.parse(fs.readFileSync('.github/gpu-ci-suites.json', 'utf8'));
+            const files = git([
+              '-c', 'core.quotePath=false', 'diff', '--no-renames', '--no-ext-diff',
+              '--no-textconv', '--ignore-submodules=none', '--name-only', '-z',
+              baseSha, mergeSha, '--',
+            ]).split('\0').filter(Boolean).map(filename => ({filename}));
+            const suites = selectSuites(files, catalog);
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number});
+            if (pr.state !== 'open' || pr.number !== pull_number ||
+                norm(pr.head?.sha) !== headSha || pr.base?.ref !== 'main') {
+              throw new Error('PR head or target changed during suite selection; rerun for the current PR head');
+            }
+            for (const [name, suite] of Object.entries(catalog.suites)) {
+              if (suite.enabled === false) core.info(`Suite ${name} is disabled: ${suite.comment}`);
+            }
+            core.setOutput('suites', JSON.stringify(suites));
+            core.setOutput('required-jobs', JSON.stringify([
+              ...new Set(['select', ...suites.flatMap(name => catalog.suites[name].jobs)]),
+            ]));
+            await core.summary.addHeading('Test suite selection')
+              .addRaw(`PR #${pull_number}, head ${headSha}: ${suites.join(', ') || 'no enabled suites affected'}`)
+              .write();
 
   build:
     name: Build UDF test artifacts

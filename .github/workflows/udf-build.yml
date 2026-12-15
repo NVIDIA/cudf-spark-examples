@@ -78,8 +78,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git rev-parse HEAD)" == "$MERGE_SHA" ]]
-          [[ "$(git show -s --format=%P HEAD)" == "$BASE_SHA $GITHUB_SHA" ]]
+          [[ "$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')" == "$MERGE_SHA" ]]
+          [[ "$(git --no-replace-objects show -s --format=%P HEAD)" == "$BASE_SHA $GITHUB_SHA" ]]
       - name: Pull published native toolchain
         id: toolchain
         run: bash examples/UDF-Examples/RAPIDS-accelerated-UDFs/ci/native-toolchain.sh pull
