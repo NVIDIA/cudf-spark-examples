@@ -43,6 +43,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 jobs:
   worker:
@@ -54,6 +55,8 @@ jobs:
       TZ: UTC
       SPARK_LOCAL_IP: 127.0.0.1
       PYTHONHASHSEED: '0'
+      MERGE_SHA: ${{ fromJSON(inputs.workload).merge-sha }}
+      BASE_SHA: ${{ fromJSON(inputs.workload).base-sha }}
     steps:
       - name: Check coordinator and approved source
         uses: NVIDIA/spark-rapids-common/runner-queue-fallback/guard@main
@@ -73,10 +76,48 @@ jobs:
           [[ "$SOURCE_REF" =~ ^refs/heads/pull-request/[0-9]+$ ]]
           [[ "$GITHUB_REF" == "$SOURCE_REF" && "$GITHUB_SHA" == "$SOURCE_SHA" ]]
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
-      - name: Checkout approved source
+          [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - name: Verify PR merge lineage
+        uses: actions/github-script@v9
+        timeout-minutes: 3
+        with:
+          retries: 2
+          retry-exempt-status-codes: 400,401,403,404,410,422,429,451
+          script: |
+            const match = /^refs\/heads\/pull-request\/([1-9][0-9]*)$/.exec(context.ref || '');
+            if (!match) throw new Error('Expected an approved copied PR');
+            const shaRe = /^[0-9a-f]{40}$/i;
+            const norm = v => (typeof v === 'string' && shaRe.test(v) ? v.toLowerCase() : null);
+            const headSha = norm(context.sha);
+            const baseSha = norm(process.env.BASE_SHA);
+            const mergeSha = norm(process.env.MERGE_SHA);
+            if (!headSha || !baseSha || !mergeSha) {
+              throw new Error('Selected merge commit or parent SHA is invalid');
+            }
+            const {data: pr} = await github.rest.pulls.get({
+              ...context.repo, pull_number: Number(match[1]),
+            });
+            if (pr.state !== 'open' || norm(pr.head?.sha) !== headSha || pr.base?.ref !== 'main') {
+              throw new Error('PR head or target changed while queued; approve and rerun the current PR');
+            }
+            if (baseSha !== norm(pr.base?.sha)) {
+              const {data: lineage} = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo, basehead: `${baseSha}...refs/heads/main`, per_page: 1,
+              });
+              if (!['ahead', 'identical'].includes(lineage.status) || norm(lineage.merge_base_commit?.sha) !== baseSha) {
+                throw new Error(`Selected base ${baseSha} is not an ancestor of main`);
+              }
+            }
+            const {data: commit} = await github.rest.git.getCommit({...context.repo, commit_sha: mergeSha});
+            const parents = (commit.parents || []).map(p => norm(p?.sha));
+            if (norm(commit.sha) !== mergeSha || parents.length !== 2 || parents[0] !== baseSha || parents[1] !== headSha) {
+              throw new Error('Selected merge commit does not match the trusted main base and approved PR head');
+            }
+      - name: Checkout approved PR merge
         uses: NVIDIA/spark-rapids-common/checkout@main
         with:
-          ref: ${{ inputs.source-sha }}
+          ref: ${{ env.MERGE_SHA }}
+          fetch-depth: 2
           persist-credentials: false
       # Keep the successful producer's artifact ID when rerunning only the coordinator.
       - name: Download CPU build artifacts
@@ -93,8 +134,9 @@ jobs:
           SOURCE_SHA: ${{ inputs.source-sha }}
         run: |
           set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
-          [[ "$(cat target/gpu-ci-source-sha.txt)" == "$SOURCE_SHA" ]]
+          [[ "$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')" == "$MERGE_SHA" ]]
+          [[ "$(git --no-replace-objects show -s --format=%P HEAD)" == "$BASE_SHA $SOURCE_SHA" ]]
+          [[ "$(cat target/gpu-ci-source-sha.txt)" == "$MERGE_SHA" ]]
       - name: Set up Java
         uses: actions/setup-java@v6.1.0
         with:

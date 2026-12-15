@@ -21,6 +21,15 @@ name: UDF build
 # After merging this workflow, workflow_dispatch on main can seed it immediately.
 on:
   workflow_call:
+    inputs:
+      merge-sha:
+        description: Verified PR test merge commit SHA for pre-merge builds
+        required: true
+        type: string
+      base-sha:
+        description: Verified target branch parent SHA of merge-sha
+        required: true
+        type: string
     outputs:
       artifact-id:
         description: Built UDF artifacts for the calling PR's GPU worker
@@ -51,14 +60,26 @@ jobs:
     timeout-minutes: 45
     env:
       TZ: UTC
+      BUILD_SHA: ${{ inputs.merge-sha || github.sha }}
     outputs:
       artifact-id: ${{ steps.artifacts.outputs.artifact-id }}
     steps:
       - name: Checkout build source
         uses: NVIDIA/spark-rapids-common/checkout@main
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.BUILD_SHA }}
+          fetch-depth: ${{ inputs.merge-sha != '' && 2 || 1 }}
           persist-credentials: false
+      - name: Verify checked-out PR merge
+        if: startsWith(github.ref, 'refs/heads/pull-request/')
+        env:
+          MERGE_SHA: ${{ inputs.merge-sha }}
+          BASE_SHA: ${{ inputs.base-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}')" == "$MERGE_SHA" ]]
+          [[ "$(git --no-replace-objects show -s --format=%P HEAD)" == "$BASE_SHA $GITHUB_SHA" ]]
       - name: Pull published native toolchain
         id: toolchain
         run: bash examples/UDF-Examples/RAPIDS-accelerated-UDFs/ci/native-toolchain.sh pull
@@ -94,7 +115,7 @@ jobs:
             ~/.cache/udf-native/ccache
             ~/.cache/udf-native/cpm
           # Each new commit saves its populated cache; ccache validates individual inputs.
-          key: udf-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/UDF-Examples/RAPIDS-accelerated-UDFs/Dockerfile', 'examples/UDF-Examples/RAPIDS-accelerated-UDFs/pom.xml') }}-${{ github.sha }}
+          key: udf-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/UDF-Examples/RAPIDS-accelerated-UDFs/Dockerfile', 'examples/UDF-Examples/RAPIDS-accelerated-UDFs/pom.xml') }}-${{ env.BUILD_SHA }}
           restore-keys: |
             udf-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/UDF-Examples/RAPIDS-accelerated-UDFs/Dockerfile', 'examples/UDF-Examples/RAPIDS-accelerated-UDFs/pom.xml') }}-
       - name: Build all UDF examples
@@ -115,7 +136,7 @@ jobs:
             -e CMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -e CMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             --entrypoint /bin/bash udf-ci:local ci/build-udfs.sh
-          printf '%s\n' "$GITHUB_SHA" > target/gpu-ci-source-sha.txt
+          printf '%s\n' "$BUILD_SHA" > target/gpu-ci-source-sha.txt
       - name: Upload test artifacts
         # Main warms caches only; PR GPU workers require a same-run artifact ID.
         if: startsWith(github.ref, 'refs/heads/pull-request/')
