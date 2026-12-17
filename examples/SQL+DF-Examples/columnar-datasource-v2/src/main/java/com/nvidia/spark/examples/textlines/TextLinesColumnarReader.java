@@ -30,12 +30,11 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.io.LongWritable;
 import org.apache.hadoop.io.Text;
-import org.apache.hadoop.mapreduce.TaskAttemptContext;
-import org.apache.hadoop.mapreduce.TaskAttemptID;
-import org.apache.hadoop.mapreduce.lib.input.FileSplit;
-import org.apache.hadoop.mapreduce.lib.input.LineRecordReader;
-import org.apache.hadoop.mapreduce.lib.input.TextInputFormat;
-import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl;
+import org.apache.hadoop.mapred.FileSplit;
+import org.apache.hadoop.mapred.JobConf;
+import org.apache.hadoop.mapred.RecordReader;
+import org.apache.hadoop.mapred.Reporter;
+import org.apache.hadoop.mapred.TextInputFormat;
 import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ArrowColumnVector;
@@ -46,8 +45,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch;
  * Reads the lines of the splits of one partition into Arrow-backed columnar batches.
  *
  * Each batch gets new vectors, and the previous batch is closed when Spark asks for the next one,
- * so a consumer never sees its buffers change. The batch limits keep every Arrow buffer at or
- * below {@code maxBatchBytes} (2 MiB by default) for typical lines.
+ * so a consumer never sees its buffers change. A line larger than {@code maxBatchBytes} gets
+ * a batch of its own.
  */
 final class TextLinesColumnarReader implements PartitionReader<ColumnarBatch> {
   // Shared and never closed. Spark 4.2 and later close a reader as soon as its input ends (and
@@ -56,20 +55,24 @@ final class TextLinesColumnarReader implements PartitionReader<ColumnarBatch> {
   // Arrow frees each buffer when its last reference is released.
   private static final BufferAllocator ALLOCATOR = new RootAllocator();
 
-  private final Configuration conf;
+  private final JobConf job;
+  private final TextInputFormat format = new TextInputFormat();
   private final TextSplitPartition partition;
   private final String[] columns;
   private final int maxBatchRows;
   private final long maxBatchBytes;
+  private final LongWritable offset = new LongWritable();
+  private final Text line = new Text();
   private int nextSplit;
-  private LineRecordReader lines;
+  private RecordReader<LongWritable, Text> lines;
   // A line read past the end of the previous batch
   private boolean pending;
   private ColumnarBatch batch;
 
   TextLinesColumnarReader(Configuration conf, TextSplitPartition partition, StructType required,
       int maxBatchRows, long maxBatchBytes) {
-    this.conf = conf;
+    this.job = new JobConf(conf);
+    format.configure(job);
     this.partition = partition;
     this.columns = required.fieldNames();
     this.maxBatchRows = maxBatchRows;
@@ -79,7 +82,7 @@ final class TextLinesColumnarReader implements PartitionReader<ColumnarBatch> {
   // Moves to the next line, opening the next split when the current one ends.
   private boolean nextLine() throws IOException {
     while (true) {
-      if (lines != null && lines.nextKeyValue()) {
+      if (lines != null && lines.next(offset, line)) {
         return true;
       }
       if (lines != null) {
@@ -92,10 +95,8 @@ final class TextLinesColumnarReader implements PartitionReader<ColumnarBatch> {
       FileSplit split = new FileSplit(new Path(partition.paths[nextSplit]),
           partition.starts[nextSplit], partition.lengths[nextSplit], new String[0]);
       nextSplit++;
-      TaskAttemptContext context = new TaskAttemptContextImpl(conf, new TaskAttemptID());
-      // Use TextInputFormat so Hadoop options like textinputformat.record.delimiter apply.
-      lines = (LineRecordReader) new TextInputFormat().createRecordReader(split, context);
-      lines.initialize(split, context);
+      // Unlike mapreduce, mapred updates the offset after skipping long lines.
+      lines = format.getRecordReader(split, job, Reporter.NULL);
     }
   }
 
@@ -114,12 +115,11 @@ final class TextLinesColumnarReader implements PartitionReader<ColumnarBatch> {
       int rows = 0;
       long bytes = 0;
       do {
-        Text line = lines.getCurrentValue();
         if (rows > 0 && (rows == maxBatchRows || bytes + line.getLength() > maxBatchBytes)) {
           pending = true;
           break;
         }
-        append(vectors, rows, lines.getCurrentKey(), line);
+        append(vectors, rows, offset, line);
         rows++;
         bytes += line.getLength();
       } while (nextLine());
@@ -138,20 +138,24 @@ final class TextLinesColumnarReader implements PartitionReader<ColumnarBatch> {
   }
 
   private FieldVector newVector(String name) {
+    int initialRows = Math.min(maxBatchRows, 1 << 12);
+    // Consumers may retain whole buffers. Start with 16 bytes per row (2 MiB at the
+    // default row limit) so small batches don't reserve the full byte limit.
+    long initialBytes = Math.min(maxBatchBytes, 16L * maxBatchRows);
     switch (name) {
       case TextLinesSource.OFFSET: {
         BigIntVector v = new BigIntVector(name, ALLOCATOR);
-        v.allocateNew(Math.min(maxBatchRows, 1 << 12));
+        v.allocateNew(initialRows);
         return v;
       }
       case TextLinesSource.LINE: {
         VarCharVector v = new VarCharVector(name, ALLOCATOR);
-        v.allocateNew(maxBatchBytes, Math.min(maxBatchRows, 1 << 12));
+        v.allocateNew(initialBytes, initialRows);
         return v;
       }
       case TextLinesSource.BYTES: {
         VarBinaryVector v = new VarBinaryVector(name, ALLOCATOR);
-        v.allocateNew(maxBatchBytes, Math.min(maxBatchRows, 1 << 12));
+        v.allocateNew(initialBytes, initialRows);
         return v;
       }
       default:

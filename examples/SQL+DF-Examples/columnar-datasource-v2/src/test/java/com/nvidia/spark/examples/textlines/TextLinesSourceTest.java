@@ -30,23 +30,27 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import org.apache.arrow.memory.ArrowBuf;
-import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
-import org.apache.hadoop.mapreduce.lib.input.FileSplit;
+import org.apache.hadoop.mapreduce.Job;
+import org.apache.hadoop.mapreduce.lib.input.FileInputFormat;
+import org.apache.hadoop.mapreduce.lib.input.TextInputFormat;
 import org.apache.spark.SparkConf;
 import org.apache.spark.serializer.KryoSerializer;
 import org.apache.spark.serializer.SerializerInstance;
 import org.apache.spark.sql.DataFrameReader;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.read.InputPartition;
+import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
@@ -143,16 +147,23 @@ public class TextLinesSourceTest {
   }
 
   @Test
-  public void doesNotFragmentFileBelowMaxPartitionBytes() {
+  public void doesNotFragmentFileBelowMaxPartitionBytes() throws IOException {
     File file = files.get(0);
     Map<String, String> opts = new HashMap<>();
     opts.put("path", file.getPath());
     opts.put("maxPartitionBytes", "1m");
-    // Smaller than the ~451 KiB file: default FileInputFormat would split at 64 KiB.
+    // A cached LocalFileSystem would still use the block size it was created with.
+    opts.put("fs.file.impl.disable.cache", "true");
     opts.put("fs.local.block.size", "65536");
     TextLinesScan scan = new TextLinesScan(
         new CaseInsensitiveStringMap(opts),
         TextLinesSource.schema(CaseInsensitiveStringMap.empty()));
+    TextLinesReaderFactory factory = (TextLinesReaderFactory) scan.createReaderFactory();
+    Job job = Job.getInstance(factory.conf.value().value());
+    FileInputFormat.setInputPaths(job, new Path(file.getPath()));
+    assertTrue("Hadoop must split the file before we test the override",
+        new TextInputFormat().getSplits(job).size() > 1);
+
     InputPartition[] parts = scan.planInputPartitions();
     assertEquals(1, parts.length);
     TextSplitPartition part = (TextSplitPartition) parts[0];
@@ -208,6 +219,21 @@ public class TextLinesSourceTest {
   }
 
   @Test
+  public void preservesOffsetsAfterSkippingLongLines() throws IOException {
+    File file = Files.createTempFile("textlines-offset", ".txt").toFile();
+    try {
+      Files.write(file.toPath(), "a\n123456\nb\n".getBytes(StandardCharsets.UTF_8));
+      List<Row> rows = reader(false)
+          .option("mapreduce.input.linerecordreader.line.maxlength", "5")
+          .option("maxBatchRows", "1")
+          .load(file.getPath()).orderBy("offset").collectAsList();
+      assertEquals(Arrays.asList(RowFactory.create(0L, "a"), RowFactory.create(9L, "b")), rows);
+    } finally {
+      file.delete();
+    }
+  }
+
+  @Test
   public void offsetsAndBytesMatchTheFile() throws IOException {
     File file = files.get(0);
     byte[] content = Files.readAllBytes(file.toPath());
@@ -239,6 +265,20 @@ public class TextLinesSourceTest {
     for (int i = 0; i < rows.size(); i++) {
       assertEquals(rows.get(i).getLong(0), reordered.get(i).getLong(1));
       assertArrayEquals((byte[]) rows.get(i).get(2), (byte[]) reordered.get(i).get(0));
+    }
+  }
+
+  @Test
+  public void ignoresInheritedInputPaths() {
+    spark.conf().set(FileInputFormat.INPUT_DIR, files.get(2).getPath());
+    try {
+      List<Row> markers = reader(false).load(files.get(0).getPath(), files.get(1).getPath())
+          .filter("line LIKE 'last line without terminator %'")
+          .select("line").orderBy("line").collectAsList();
+      assertEquals(Arrays.asList(RowFactory.create("last line without terminator 0"),
+          RowFactory.create("last line without terminator 1")), markers);
+    } finally {
+      spark.conf().unset(FileInputFormat.INPUT_DIR);
     }
   }
 
@@ -279,6 +319,44 @@ public class TextLinesSourceTest {
     }
   }
 
+  private PartitionReader<ColumnarBatch> fullReader(File file, int maxBatchRows) {
+    Map<String, String> opts = new HashMap<>();
+    opts.put("path", file.getPath());
+    opts.put("includeBytes", "true");
+    opts.put("maxBatchRows", String.valueOf(maxBatchRows));
+    CaseInsensitiveStringMap options = new CaseInsensitiveStringMap(opts);
+    TextLinesScan scan = new TextLinesScan(options, TextLinesSource.schema(options));
+    InputPartition[] parts = scan.planInputPartitions();
+    assertEquals(1, parts.length);
+    return scan.createReaderFactory().createColumnarReader(parts[0]);
+  }
+
+  @Test
+  public void growsSmallBatchesToFitLongLines() throws IOException {
+    File file = Files.createTempFile("textlines-grow", ".txt").toFile();
+    try {
+      String wide = String.join("", Collections.nCopies(65536, "x"));
+      Files.write(file.toPath(), Arrays.asList("a", "b", wide, "c"), StandardCharsets.UTF_8);
+      try (PartitionReader<ColumnarBatch> r = fullReader(file, 2)) {
+        assertTrue(r.next());
+        assertEquals(2, r.get().numRows());
+        for (int c = 1; c <= 2; c++) {
+          ArrowColumnVector col = (ArrowColumnVector) r.get().column(c);
+          long size = col.getValueVector().getDataBuffer().getReferenceManager().getSize();
+          assertTrue("Short lines reserved " + size + " bytes for column " + c,
+              size < wide.length());
+        }
+        assertTrue(r.next());
+        assertEquals(2, r.get().numRows());
+        assertEquals(wide, r.get().column(1).getUTF8String(0).toString());
+        assertArrayEquals(wide.getBytes(StandardCharsets.UTF_8), r.get().column(2).getBinary(0));
+        assertFalse(r.next());
+      }
+    } finally {
+      file.delete();
+    }
+  }
+
   @Test
   public void keepsArrowBuffersWithinTwoMiBWithDefaultLimits() throws IOException {
     int rows = TextLinesScan.DEFAULT_MAX_BATCH_ROWS + 10;
@@ -289,15 +367,9 @@ public class TextLinesSourceTest {
     File manyShort = Files.createTempFile("textlines-short", ".txt").toFile();
     try {
       Files.write(manyShort.toPath(), emptyLines);
-      FileSplit split = new FileSplit(new Path(manyShort.getPath()), 0, manyShort.length(),
-          new String[0]);
-      TextSplitPartition partition = TextSplitPartition.of(Collections.singletonList(split));
-      Map<String, String> opts = Collections.singletonMap("includeBytes", "true");
-      StructType fullSchema = TextLinesSource.schema(new CaseInsensitiveStringMap(opts));
       long twoMiB = 2L << 20;
-      try (TextLinesColumnarReader r = new TextLinesColumnarReader(
-          new Configuration(), partition, fullSchema,
-          TextLinesScan.DEFAULT_MAX_BATCH_ROWS, twoMiB)) {
+      try (PartitionReader<ColumnarBatch> r =
+          fullReader(manyShort, TextLinesScan.DEFAULT_MAX_BATCH_ROWS)) {
         assertTrue(r.next());
         ColumnarBatch firstBatch = r.get();
         assertEquals(TextLinesScan.DEFAULT_MAX_BATCH_ROWS, firstBatch.numRows());
@@ -349,6 +421,13 @@ public class TextLinesSourceTest {
     assertEquals(s1, s2);
     assertEquals(s1.hashCode(), s2.hashCode());
     assertNotEquals(s1, s3);
+
+    Map<String, String> lower = new HashMap<>(opts);
+    lower.put("textinputformat.record.delimiter", "|");
+    Map<String, String> upper = new HashMap<>(opts);
+    upper.put("textinputformat.record.DELIMITER", "|");
+    assertNotEquals(new TextLinesScan(new CaseInsensitiveStringMap(lower), schema),
+        new TextLinesScan(new CaseInsensitiveStringMap(upper), schema));
 
     // Case-insensitive option merge in TextLinesTable: scan option overrides table option.
     Map<String, String> tableOpts = new HashMap<>();

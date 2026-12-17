@@ -23,7 +23,7 @@ The source returns these columns:
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `offset` | `BIGINT` | Byte offset of the line in its file |
+| `offset` | `BIGINT` | Hadoop record offset. For uncompressed files this is the byte offset of the line. Do not use it to seek in a compressed file. |
 | `line` | `STRING` | The line, without the line terminator |
 | `bytes` | `BINARY` | The same bytes as `line`, only with the option `includeBytes=true` |
 
@@ -32,8 +32,8 @@ Options:
 | Option | Default | Description |
 |--------|---------|-------------|
 | `includeBytes` | `false` | Add the `bytes` column |
-| `maxPartitionBytes` | `spark.sql.files.maxPartitionBytes` | Largest number of bytes in one partition (scaled by default parallelism when unset, like Spark's file sources) |
-| `maxBatchBytes` | `2m` | Largest number of line bytes in one batch |
+| `maxPartitionBytes` | `spark.sql.files.maxPartitionBytes` | Target input size per partition, scaled by default parallelism when unset. Hadoop split boundaries, minimum split sizes and unsplittable files can exceed this target. |
+| `maxBatchBytes` | `2m` | Soft limit on line bytes per batch, excluding terminators. A larger line gets its own batch. |
 | `maxBatchRows` | `131072` | Largest number of lines in one batch |
 
 Other options are passed to Hadoop, like the options of Spark's file sources, for example
@@ -53,28 +53,31 @@ The example is built against Spark 3.5.2 and was tested with Spark 3.5.2 and 4.2
 
 ## Run
 
-On the CPU:
+[demo.py](demo.py) reads existing input by default. To create a sample and run the query on the
+CPU, pass `--generate` with a new directory. Spark refuses to overwrite an existing path.
 
 ```shell
+EXAMPLE_JAR=target/columnar-datasource-v2-example-26.12.0-SNAPSHOT.jar
 $SPARK_HOME/bin/spark-submit \
-  --jars target/columnar-datasource-v2-example-<version>.jar \
-  demo.py /tmp/textlines-demo
+  --jars "$EXAMPLE_JAR" \
+  demo.py --generate file:///tmp/textlines-demo
 ```
 
-With the cuDF plugin, add the plugin jar (`_2.12` for Spark 3.x, `_2.13` for Spark 4.x) and enable
-it, see the
+To read the same sample on the GPU, omit `--generate` and set `PLUGIN_JAR` to the cuDF plugin
+jar for your Spark and Scala versions (`_2.12` for Spark 3.5 here, `_2.13` for Spark 4.x).
+The artifact name changed from `rapids-4-spark` in 26.10 to `cudf-spark` in 26.12. See the
 [getting started guides](https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html):
 
 ```shell
+PLUGIN_JAR=/path/to/cudf-spark_2.12-26.12.0-SNAPSHOT-cuda12.jar
 $SPARK_HOME/bin/spark-submit \
-  --jars rapids-4-spark_2.12-<version>-cuda12.jar,target/columnar-datasource-v2-example-<version>.jar \
+  --jars "$PLUGIN_JAR,$EXAMPLE_JAR" \
   --conf spark.plugins=com.nvidia.spark.SQLPlugin \
-  demo.py /tmp/textlines-demo
+  demo.py file:///tmp/textlines-demo
 ```
 
-[demo.py](demo.py) writes a small sample to the local path if it does not exist, groups the lines by
-length, and prints the result and the final physical plan. In Scala or Python, the source is
-used like any other:
+The demo groups lines by length and prints the result and the final physical plan. In Scala or
+Python, the source is used like any other:
 
 ```python
 df = spark.read.format("textlines").option("includeBytes", "true").load(path)
@@ -87,7 +90,7 @@ the GPU:
 GpuHashAggregate (keys=[_groupingexpression#20], functions=[partial_gpucount(1, false), ...])
 +- GpuProject [offset#0L, line#1, bytes#2, length(line#1) AS _groupingexpression#20], true
    +- HostColumnarToGpu targetsize(1073741824)
-      +- BatchScan textlines[offset#0L, line#1, bytes#2] TextLinesScan(/tmp/textlines-demo)
+      +- BatchScan textlines[offset#0L, line#1, bytes#2] TextLinesScan(file:///tmp/textlines-demo)
 ```
 
 For comparison, `spark.read.text` returns rows, so its scan is followed by
@@ -100,10 +103,11 @@ For comparison, `spark.read.text` returns rows, so its scan is followed by
 small; a few MiB each is enough. A task does not combine batches with other tasks, so the source
 packs small files into one partition, as Spark's file sources do.
 
-Starting with version 26.12, the plugin copies Arrow vectors of fixed-width, string and binary
-types into its host columns in bulk, one buffer at a time. Earlier versions read the same
-batches, but a schema with a binary column is copied value by value. The source works with both;
-only the speed of the copy differs.
+Starting with version 26.12, the plugin copies each batch's fixed-width, string and binary Arrow
+vectors into its own host columns in bulk, without retaining the source buffers. In 26.10, a
+schema with a binary column is copied value by value. Without that column, the plugin can retain
+the Arrow buffers of several batches until it builds a GPU batch. Unused capacity in those
+buffers still counts toward peak host memory.
 
 ## Writing your own source
 
@@ -122,10 +126,12 @@ Points that this example handles, and that matter for any columnar source:
   closed; each buffer is freed when its last reference is released.
 - **Keep Arrow buffers small.** With Spark 3.5, Arrow's Netty pool uses 4 MiB chunks; buffers
   larger than 4 MiB are allocated outside the pool and buffers of 4 MiB allocate a fresh chunk,
-  zero-filled on every allocation. The default batch limits (`2m` and `131072` rows) keep every
-  buffer, including `BigIntVector`'s combined data and validity buffer, at or below 2 MiB. A source
-  that needs larger buffers can use an Arrow `AllocationManager` that allocates with `malloc`
-  instead.
+  zero-filled on every allocation. The default batch limits (`2m` and `131072` rows) keep buffers,
+  including `BigIntVector`'s combined data and validity buffer, at or below 2 MiB unless a single
+  line exceeds 2 MiB. For smaller row limits, the reader initially requests at most 16 bytes per
+  row for each of `line` and `bytes`. This is a sizing estimate, not a line length limit: `setSafe`
+  grows the vectors as needed. A source that needs larger buffers can use an Arrow
+  `AllocationManager` that allocates with `malloc` instead.
 - **Use the Hadoop settings of the session and the read.** Like Spark's file sources,
   [TextLinesScan](src/main/java/com/nvidia/spark/examples/textlines/TextLinesScan.java) starts
   from `sessionState().newHadoopConf()`, which includes settings made with `spark.conf.set`, and

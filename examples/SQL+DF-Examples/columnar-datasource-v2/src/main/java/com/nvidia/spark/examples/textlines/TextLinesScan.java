@@ -19,6 +19,7 @@ package com.nvidia.spark.examples.textlines;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -48,8 +49,7 @@ import org.apache.spark.util.SerializableConfiguration;
 
 /** Splits the files like Hadoop's TextInputFormat and packs the splits into partitions. */
 final class TextLinesScan implements Scan, Batch {
-  // The defaults keep every Arrow buffer (including BigIntVector's combined data+validity buffer)
-  // at or below 2 MiB; see the README.
+  // The defaults keep Arrow buffers at or below 2 MiB unless a single line is larger.
   static final int DEFAULT_MAX_BATCH_ROWS = 1 << 17;
   static final String DEFAULT_MAX_BATCH_BYTES = "2m";
 
@@ -182,9 +182,8 @@ final class TextLinesScan implements Scan, Batch {
     List<InputSplit> splits;
     try {
       Job job = Job.getInstance(new Configuration(hadoopConf()));
-      for (String path : paths()) {
-        FileInputFormat.addInputPath(job, new Path(path));
-      }
+      Path[] inputs = Arrays.stream(paths()).map(Path::new).toArray(Path[]::new);
+      FileInputFormat.setInputPaths(job, inputs);
       // TextInputFormat keeps compressed files that cannot be split in one piece.
       // Override listStatus and computeSplitSize so splitting is not fragmented by a small
       // filesystem block size (e.g. 32 MiB on LocalFS/S3A) and scales the default partition cap
@@ -243,11 +242,13 @@ final class TextLinesScan implements Scan, Batch {
       return false;
     }
     TextLinesScan that = (TextLinesScan) o;
-    return options.equals(that.options) && required.equals(that.required);
+    // Hadoop configuration keys are case-sensitive, even though Spark options are not.
+    return options.asCaseSensitiveMap().equals(that.options.asCaseSensitiveMap())
+        && required.equals(that.required);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(options, required);
+    return Objects.hash(options.asCaseSensitiveMap(), required);
   }
 }

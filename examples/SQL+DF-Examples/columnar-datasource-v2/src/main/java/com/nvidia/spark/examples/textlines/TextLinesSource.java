@@ -36,7 +36,8 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap;
  *
  * Columns:
  * <ul>
- *   <li>{@code offset} (BIGINT): byte offset of the line in its file</li>
+ *   <li>{@code offset} (BIGINT): Hadoop record offset. This is the byte offset of the line
+ *       in an uncompressed file, not a physical offset into a compressed file.</li>
  *   <li>{@code line} (STRING): the line, without the line terminator</li>
  *   <li>{@code bytes} (BINARY): the same bytes as {@code line}, only with the option
  *       {@code includeBytes=true}</li>

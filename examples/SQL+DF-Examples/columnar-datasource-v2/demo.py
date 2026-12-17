@@ -14,31 +14,27 @@
 # limitations under the License.
 #
 
-"""Reads text files with the textlines source and prints the physical plan.
+"""Read text files with the textlines source and print the physical plan."""
 
-Usage: spark-submit --jars <plugin jar>,<example jar> demo.py <input path>
-If the local input path does not exist, a small sample is written there first.
-"""
-
-import os
-import sys
-from urllib.parse import unquote, urlparse
+import argparse
 
 from pyspark.sql import SparkSession, functions as F
 
-path = sys.argv[1]
+parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+parser.add_argument("path", help="Input path to read")
+parser.add_argument("--generate", action="store_true",
+                    help="Write sample data before reading. The path must not exist.")
+args = parser.parse_args()
+
 spark = SparkSession.builder.appName("textlines-demo").getOrCreate()
 
-parsed = urlparse(path)
-local_path = unquote(parsed.path) if parsed.scheme == "file" else path
-if (parsed.scheme in ("", "file") and parsed.netloc in ("", "localhost")
-        and not os.path.exists(local_path)):
+if args.generate:
     (spark.range(0, 2_000_000, numPartitions=8)
      .select(F.concat_ws(" ", F.lit("record"), F.col("id"),
                          F.sha2(F.col("id").cast("string"), 256)).alias("value"))
-     .write.text(path))
+     .write.text(args.path))
 
-lines = spark.read.format("textlines").option("includeBytes", "true").load(path)
+lines = spark.read.format("textlines").option("includeBytes", "true").load(args.path)
 result = (lines
           .groupBy(F.length("line").alias("length"))
           .agg(F.count("*").alias("lines"),
