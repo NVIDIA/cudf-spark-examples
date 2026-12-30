@@ -26,7 +26,6 @@
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <thrust/iterator/counting_iterator.h>
@@ -132,8 +131,11 @@ std::unique_ptr<cudf::column> cosine_similarity(cudf::lists_column_view const& l
     throw std::invalid_argument("input list lengths do not match for every row");
   }
 
-  // allocate the vector of float results
-  rmm::device_uvector<float> float_results(row_count, stream);
+  // the validity of the output is the bitwise-and of the two input validity masks
+  auto [null_mask, null_count] =
+    cudf::bitmask_and(cudf::table_view({lv1.parent(), lv2.parent()}), stream);
+  auto result = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::FLOAT32}, row_count, std::move(null_mask), null_count, stream);
 
   // compute the cosine similarity
   auto const lv1_data = lv1.child().data<float>();
@@ -143,15 +145,8 @@ std::unique_ptr<cudf::column> cosine_similarity(cudf::lists_column_view const& l
   thrust::transform(rmm::exec_policy(stream),
                     thrust::make_counting_iterator<cudf::size_type>(0),
                     thrust::make_counting_iterator<cudf::size_type>(row_count),
-                    float_results.data(),
+                    result->mutable_view().data<float>(),
                     cosine_similarity_functor({lv1_data, lv2_data, lv1_offsets, lv2_offsets}));
 
-  // the validity of the output is the bitwise-and of the two input validity masks
-  auto [null_mask, null_count] = cudf::bitmask_and(cudf::table_view({lv1.parent(), lv2.parent()}));
-
-  return std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::FLOAT32},
-                                        row_count,
-                                        float_results.release(),
-                                        std::move(null_mask),
-                                        null_count);
+  return result;
 }
